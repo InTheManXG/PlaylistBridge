@@ -385,6 +385,9 @@ struct HistoryItem: Identifiable {
         guard !completed, total > 0 else { return }
         run(localPreview ? "核对本机资料库" : "核对 Apple Music 账号") {
             try await self.verifyAccount()
+            if let native = self.active as? LocalApple {
+                try await native.preflight(Set(self.lists.flatMap { $0.items.map(\.id) }))
+            }
             self.confirm = true
         }
     }

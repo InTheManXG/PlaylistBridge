@@ -1,9 +1,10 @@
 import Foundation
+import iTunesLibrary
 import OSAKit
 
 // 歌名和歌手只有检索意义。写入时只认资料库、来源歌单、曲目和目标歌单的 persistent ID。
 struct LocalIndex {
-    let library: String
+    private(set) var library: String
     var playlists: Set<String>
     private var songs = [Song]()
     private var source = [String: String]()
@@ -59,6 +60,17 @@ struct LocalIndex {
             .prefix(60).map { songs[$0] }
     }
 
+    // iTunesLibrary 的“音乐”歌单不一定等同于脚本的 library playlist 1。
+    // 只有在脚本侧逐一确认相同的曲目编号后才允许绑定写入资料库。
+    mutating func bind(_ actual: String, sources: [String: String]) throws {
+        guard Self.valid(actual), library.isEmpty || library == actual else { throw MusicCommands.failure(-27001) }
+        library = actual
+        for (id, list) in sources {
+            guard source[id] != nil, Self.valid(list) else { throw MusicCommands.failure(-27004) }
+            source[id] = list
+        }
+    }
+
     func selection(_ ids: [String]) throws -> [String] {
         var seen = Set<String>()
         return try ids.filter { seen.insert($0).inserted }.map { id in
@@ -72,7 +84,9 @@ struct LocalIndex {
 enum MusicCommands {
     static let source = """
     on librarykey()
-        tell application id "com.apple.Music" to return persistent ID of library playlist 1
+        with timeout of 15 seconds
+            tell application id "com.apple.Music" to return persistent ID of library playlist 1
+        end timeout
     end librarykey
 
     on verifylibrary(libKey)
@@ -90,6 +104,12 @@ enum MusicCommands {
             return (get first user playlist whose persistent ID is listKey)
         end tell
     end sourcelist
+
+    on trackkeys(libKey, listKey)
+        my verifylibrary(libKey)
+        set originList to my sourcelist(libKey, listKey)
+        tell application id "com.apple.Music" to return persistent ID of every track of originList
+    end trackkeys
 
     on columnsfor(libKey, listKey)
         my verifylibrary(libKey)
@@ -229,6 +249,44 @@ private actor MusicAutomation {
         return key
     }
 
+    // 使用系统只读快照预览。系统框架无法初始化时，才回退到 Music 自动化接口。
+    func readSnapshot() throws -> LocalIndex {
+        let library: ITLibrary
+        do { library = try ITLibrary(apiVersion: "1.0") }
+        catch { return try load() }
+        func key(_ number: NSNumber) -> String { String(format: "%016llX",number.uint64Value) }
+        let lists = library.allPlaylists.filter { $0.distinguishedKind.rawValue == 0 && $0.kind != .folder }
+        var index = LocalIndex(library:"", playlists:Set(lists.map { key($0.persistentID) }))
+        func add(_ items: [ITLibMediaItem], playlist: String) throws {
+            for item in items {
+                try Task.checkCancellation()
+                // ITLibMediaItemMediaKind 中 1 为旧版未知音频，2 为歌曲。
+                guard [1,2].contains(item.mediaKind.rawValue) else { continue }
+                let song = Song(id:key(item.persistentID),title:item.title,artist:item.artist?.name ?? "",
+                                album:item.album.title ?? "",durationMs:Int(item.totalTime))
+                index.add(song,from:playlist)
+            }
+        }
+        try add(library.allMediaItems,playlist:"")
+        for list in lists { try add(list.items,playlist:key(list.persistentID)) }
+        return index
+    }
+
+    func verifySelection(_ ids: Set<String>, in currentIndex: LocalIndex) throws -> LocalIndex {
+        let lib = try current()
+        var need = ids
+        var verified = [String:String]()
+        let sources = [lib] + Array(currentIndex.playlists)
+        for origin in sources where !need.isEmpty {
+            let available = try MusicCommands.keys(run("trackkeys", [lib,origin]))
+            for song in available where need.remove(song) != nil { verified[song] = origin }
+        }
+        guard need.isEmpty else { throw MusicCommands.failure(-27004) }
+        var updated = currentIndex
+        try updated.bind(lib,sources:verified)
+        return updated
+    }
+
     func load() throws -> LocalIndex {
         let key = try current()
         let lists = try MusicCommands.keys(run("playlistkeys", [key]))
@@ -273,19 +331,25 @@ private actor MusicAutomation {
 
     func refresh() async throws -> Connection {
         index = nil
-        index = try await automation.load()
+        index = try await automation.readSnapshot()
         return Connection(region: "local", authorized: true)
     }
 
     func connect() async throws -> Connection {
         guard let index else { return try await refresh() }
-        guard try await automation.current() == index.library else { throw MusicCommands.failure(-27001) }
+        if !index.library.isEmpty {
+            guard try await automation.current() == index.library else { throw MusicCommands.failure(-27001) }
+        }
         return Connection(region: "local", authorized: true)
     }
 
     func search(_ region: String, _ term: String) async throws -> [Song] {
         guard region == "local" else { throw BridgeError("当前不是本机曲库，请重新选择来源。") }
         return try snapshot().search(term)
+    }
+
+    func preflight(_ ids: Set<String>) async throws {
+        index = try await automation.verifySelection(ids, in: snapshot())
     }
 
     func candidates(_ source: Song) -> [Song] { index?.candidates(source) ?? [] }

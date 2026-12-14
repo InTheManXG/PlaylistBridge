@@ -143,7 +143,7 @@ struct ImportView: View {
                         Button("登录 Apple Music…") { vm.login(true) }
                     }
                 }
-                Text(vm.useLocal ? (vm.localSummary.isEmpty ? "仅匹配“音乐”已有歌曲。首次使用需要允许自动化控制。" : vm.localSummary) :
+                Text(vm.useLocal ? (vm.localSummary.isEmpty ? "仅匹配“音乐”已有歌曲。写入前需要允许自动化控制。" : vm.localSummary) :
                      "将歌名和艺人发给 Apple Music 检索，可匹配尚未收藏的歌曲。")
                     .font(.callout).foregroundStyle(.secondary)
             }

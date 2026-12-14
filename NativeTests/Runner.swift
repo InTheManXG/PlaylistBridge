@@ -11,6 +11,17 @@ import AppKit
             try localAppleChecks()
             try updateChecks()
             print("本机缓存、音乐脚本模拟和更新安全检查通过")
+            if CommandLine.arguments.contains("--music-read") {
+                let service = LocalApple()
+                _ = try await service.refresh()
+                print("本机资料库",service.songCount,"首歌曲",service.playlistCount,"张用户歌单")
+                if CommandLine.arguments.contains("--cache") {
+                    let lists = try LocalNet.read()
+                    let all = lists.flatMap { $0.tracks }
+                    let matches = all.filter { Matcher.rank($0,service.candidates($0)).automatic }
+                    print("本机匹配",matches.count,"/",all.count)
+                }
+            }
             if CommandLine.arguments.contains("--cache") {
                 let items = try LocalNet.read()
                 print("本机缓存歌单数",items.count,"读到的曲目位置",items.reduce(0) { $0 + $1.tracks.count })
